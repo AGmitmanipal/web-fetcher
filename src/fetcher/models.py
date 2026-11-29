@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from strenum import StrEnum
+from enum import StrEnum
 from datetime import datetime
 
 class Status(StrEnum):
@@ -13,10 +13,11 @@ class Page(BaseModel):
     url: str
     status: Status
     attempts: int
-    elapsed_ms: datetime
+    elapsed_ms: int
     http_status: int | None = None
     final_url: str | None = None
     title: str | None = None
     text: str | None = None
     word_count: int = 0
     error: str | None = None
+    fetched_at: datetime
