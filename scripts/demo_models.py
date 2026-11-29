@@ -1,10 +1,10 @@
-"""Chapter 4: what a Page looks like as JSON, and what Pydantic does with bad data."""
+"""Demonstration script: Page model serialization and validation."""
 
 from datetime import UTC, datetime
 
 from pydantic import ValidationError
 
-from ..src import Page, Status
+from web_fetcher.models import Page, Status
 
 page = Page(
     url="https://en.wikipedia.org/wiki/Huffman_coding",
@@ -20,7 +20,7 @@ page = Page(
 
 print(page.model_dump_json(indent=2))
 
-bad = {
+bad: dict[str, object] = {
     "url": "https://x.com",
     "status": "okay",
     "attempts": "two",

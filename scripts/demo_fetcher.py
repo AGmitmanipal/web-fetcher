@@ -1,13 +1,11 @@
-"""Chapters 6 to 8: run the Fetcher on a few URLs and print what came back, in finishing order."""
+"""Demonstration script: run Fetcher on sample URLs and print finishing results."""
 
 import argparse
 import asyncio
 
 from rich.console import Console
 
-from ..src import DEFAULT_USER_AGENT, FetchConfig
-from ..src import Fetcher
-from ..src import setup_logging
+from web_fetcher import DEFAULT_USER_AGENT, FetchConfig, Fetcher, setup_logging
 
 
 async def main(args: argparse.Namespace) -> None:
@@ -25,7 +23,7 @@ async def main(args: argparse.Namespace) -> None:
             )
 
 
-if __name__ == "__main__":  # the cleaning processes import this file; they must not re-run it
+if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("urls", nargs="+")
     parser.add_argument("--concurrency", type=int, default=10)
