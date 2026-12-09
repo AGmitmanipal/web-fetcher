@@ -1,20 +1,22 @@
 # Async Website Crawler (`web-fetcher`)
 
-A clean, polite, asynchronous Python website crawler built with `asyncio`, `HTTPX`, `BeautifulSoup`, and `SQLite`.
+A clean, polite, asynchronous Python web crawler built with `asyncio`, `HTTPX`, `BeautifulSoup`, and `SQLite`.
 
-Given a starting URL, it reads `robots.txt` and XML sitemaps, crawls same-site HTML pages concurrently up to a configurable depth and page limit, respects request rate limits, retries transient failures, extracts readable page text and links, and stores everything in SQLite (with optional JSONL export).
+It reads seed URLs from `url.txt` (or a CLI URL), applies bot rules from `robot.txt` alongside each target website's remote `/robots.txt`, fetches pages and discovers links concurrently, extracts readable page text, and stores pages and link graphs in SQLite (`crawler.db`).
 
 ---
 
 ## Project Structure
 
-- [crawler.py](file:///d:/web-fetcher/crawler.py) — CLI entry point (`argparse`), validation, crawl summary, and `--inspect` / `--export-jsonl` options.
-- [crawler_engine.py](file:///d:/web-fetcher/crawler_engine.py) — Async BFS worker queue, `asyncio.Semaphore` concurrency, rate limiting, `robots.txt` checking, same-site redirect handling, retries with jitter, and HTML text/link extraction.
-- [crawler_sitemaps.py](file:///d:/web-fetcher/crawler_sitemaps.py) — Discovers seed URLs from `robots.txt` `Sitemap:` directives or `/sitemap.xml` (including `<sitemapindex>`).
+- [url.txt](file:///d:/web-fetcher/url.txt) — Seed URLs to crawl (one per line; `#` comments supported).
+- [robot.txt](file:///d:/web-fetcher/robot.txt) — Local bot rules (`User-agent`, `Crawl-delay`, `Disallow`, `Allow`) enforced alongside each site's `/robots.txt`.
+- [crawler.py](file:///d:/web-fetcher/crawler.py) — CLI entry point (`argparse`), reading `url.txt` / `robot.txt` or a single URL, printing summaries, and exporting JSONL.
+- [crawler_engine.py](file:///d:/web-fetcher/crawler_engine.py) — Async BFS worker queue, `asyncio.Semaphore` concurrency, per-host rate limiting, local + remote `robots.txt` checking, same-site redirect handling, retries with jitter, and HTML text/link extraction.
+- [crawler_sitemaps.py](file:///d:/web-fetcher/crawler_sitemaps.py) — Discovers seed URLs from `robots.txt` `Sitemap:` directives or `/sitemap.xml`.
 - [crawler_storage.py](file:///d:/web-fetcher/crawler_storage.py) — SQLite storage (`pages` and `links` tables), automatic schema migration, summary queries, and JSONL export.
-- [crawler_urls.py](file:///d:/web-fetcher/crawler_urls.py) — URL normalization (removing fragments, credentials, default ports) and non-page extension filtering.
-- [demo.py](file:///d:/web-fetcher/demo.py) — Self-contained local demo server + crawler run so you can verify everything works offline in seconds.
-- [tests/test_crawler.py](file:///d:/web-fetcher/tests/test_crawler.py) — Automated `pytest` suite covering URL logic, HTML extraction, SQLite storage, robots, sitemaps, redirects, retries, and CLI.
+- [crawler_urls.py](file:///d:/web-fetcher/crawler_urls.py) — URL normalization, file extension filtering, `url.txt` loader, and `robot.txt` parser.
+- [demo.py](file:///d:/web-fetcher/demo.py) — Live runnable demo that loads `url.txt` + `robot.txt`, fetches real web pages and links, and saves them to `crawler.db`.
+- [tests/test_crawler.py](file:///d:/web-fetcher/tests/test_crawler.py) — Automated `pytest` suite.
 
 ---
 
@@ -26,24 +28,27 @@ Given a starting URL, it reads `robots.txt` and XML sitemaps, crawls same-site H
 python -m pip install -r requirements.txt
 ```
 
-For running tests and type checks:
+For tests and type checks:
 
 ```powershell
 python -m pip install -r requirements-dev.txt
 ```
 
-### 2. Run the Offline Demo (Guaranteed to Work Anywhere)
+### 2. Run the Live Demo (`url.txt` + `robot.txt` -> `crawler.db`)
+
+Edit [url.txt](file:///d:/web-fetcher/url.txt) and [robot.txt](file:///d:/web-fetcher/robot.txt) as desired, then run:
 
 ```powershell
 python demo.py
 ```
 
-This starts a temporary local HTTP server on `127.0.0.1`, crawls it with `robots.txt` + `sitemap.xml` + multi-depth links + redirects + blocked paths, saves to SQLite, exports JSONL, and prints the summary.
-
-### 3. Crawl a Website via CLI
+### 3. Use the CLI Directly
 
 ```powershell
-# Crawl up to 15 pages at depth <= 2, saving to crawler.db
+# Crawl using url.txt and robot.txt, saving to crawler.db
+python crawler.py --urls-file url.txt --robots-file robot.txt --max-pages 15 --max-depth 1 --fresh
+
+# Or crawl a single starting URL (uses sitemap.xml + remote robots.txt)
 python crawler.py https://quotes.toscrape.com/ --max-pages 15 --max-depth 2 --delay 0.5 --fresh
 
 # Inspect saved results anytime without re-crawling
@@ -59,14 +64,17 @@ python crawler.py --inspect --database crawler.db --export-jsonl pages.jsonl
 
 | Flag | Default | Description |
 |---|---|---|
-| `url` | — | Starting URL (`http://` or `https://`), optional with `--inspect` |
+| `url` | — | Optional single starting URL (`http://` or `https://`) |
+| `--urls-file` | `url.txt` (when `url` omitted) | Path to file containing seed URLs |
+| `--robots-file` | `robot.txt` (when present with `url.txt`) | Path to local bot rules file |
 | `--max-pages` | `20` | Maximum unique URLs to enqueue and process |
 | `--max-depth` | `2` | Maximum link hop depth from seed URLs |
 | `--workers` | `3` | Maximum concurrent HTTP requests (`asyncio.Semaphore`) |
-| `--delay` | `1.0` | Minimum seconds between request starts |
+| `--delay` | `1.0` | Minimum seconds between request starts per host |
 | `--timeout` | `10.0` | Per-request HTTP timeout in seconds |
 | `--retries` | `2` | Retries on transient errors (`408`, `429`, `5xx`, timeouts) |
-| `--no-robots` | `False` | Skip `robots.txt` checks (not recommended for public sites) |
+| `--no-robots` | `False` | Ignore remote `/robots.txt` rules |
+| `--sitemaps` / `--no-sitemaps` | auto | Enable/disable `sitemap.xml` discovery |
 | `--database` | `crawler.db` | SQLite database file path |
 | `--fresh` | `False` | Clear existing rows in `--database` before crawling |
 | `--export-jsonl` | — | Export stored pages to a `.jsonl` file |
@@ -78,6 +86,5 @@ python crawler.py --inspect --database crawler.db --export-jsonl pages.jsonl
 
 ```powershell
 python -m pytest -v
-python -m mypy crawler.py crawler_engine.py crawler_sitemaps.py crawler_storage.py crawler_urls.py demo.py tests/test_crawler.py
+python -m mypy --strict crawler.py crawler_engine.py crawler_sitemaps.py crawler_storage.py crawler_urls.py demo.py tests/test_crawler.py
 ```
-

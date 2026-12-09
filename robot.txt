@@ -1,0 +1,8 @@
+# Local bot rules enforced by the crawler alongside each site's own /robots.txt
+User-agent: RynoviLearningBot
+Crawl-delay: 0.5
+Disallow: /login
+Disallow: /tag/humor/
+Disallow: /wiki/Special:
+Disallow: /w/
+Allow: /

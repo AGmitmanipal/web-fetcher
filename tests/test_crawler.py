@@ -12,7 +12,7 @@ import pytest
 
 from crawler_engine import Crawler, extract_html_content
 from crawler_storage import PageStore
-from crawler_urls import is_page_url, normalize_url
+from crawler_urls import is_page_url, load_local_robots, load_urls_file, normalize_url
 
 
 def test_normalize_url_valid_and_invalid() -> None:
@@ -263,6 +263,85 @@ def test_crawler_validation_errors() -> None:
         Crawler("ftp://example.com", 5, 1, 1, 0.0, ":memory:")
     with pytest.raises(ValueError, match="max_pages"):
         Crawler("https://example.com", 0, 1, 1, 0.0, ":memory:")
+
+
+def test_load_urls_file_and_local_robots(tmp_path: Path) -> None:
+    urls_file = tmp_path / "url.txt"
+    urls_file.write_text(
+        "# comment\n\nhttps://Example.COM/a#top\nhttps://example.com/a\nhttps://other.org/b\n",
+        encoding="utf-8",
+    )
+    loaded = load_urls_file(urls_file)
+    assert loaded == ["https://example.com/a", "https://other.org/b"]
+
+    robots_file = tmp_path / "robot.txt"
+    robots_file.write_text(
+        "User-agent: RynoviLearningBot\nCrawl-delay: 0.75\nDisallow: /private/\nAllow: /\n",
+        encoding="utf-8",
+    )
+    parser, delay = load_local_robots(robots_file, "RynoviLearningBot/1.0")
+    assert delay == 0.75
+    assert parser.can_fetch("RynoviLearningBot/1.0", "https://example.com/public") is True
+    assert parser.can_fetch("RynoviLearningBot/1.0", "https://example.com/private/x") is False
+
+
+def test_crawler_multi_seed_and_local_robots_file(tmp_path: Path) -> None:
+    urls_file = tmp_path / "url.txt"
+    urls_file.write_text("https://alpha.test/\nhttps://beta.test/\n", encoding="utf-8")
+
+    robots_file = tmp_path / "robot.txt"
+    robots_file.write_text(
+        "User-agent: *\nCrawl-delay: 0.0\nDisallow: /secret\n",
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        if host == "alpha.test" and path == "/":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>Alpha</title></head><body><a href='/secret'>Secret</a><a href='/open'>Open</a></body></html>",
+                request=request,
+            )
+        if host == "alpha.test" and path == "/open":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>Alpha Open</title></head><body><p>Allowed</p></body></html>",
+                request=request,
+            )
+        if host == "beta.test" and path == "/":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>Beta</title></head><body><p>Beta content</p></body></html>",
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    crawler = Crawler(
+        start_urls=load_urls_file(urls_file),
+        robots_file=robots_file,
+        use_sitemaps=False,
+        max_pages=10,
+        max_depth=1,
+        workers=2,
+        delay=0.0,
+        database=str(tmp_path / "multi.db"),
+        transport=httpx.MockTransport(handler),
+        quiet=True,
+    )
+    summary = asyncio.run(crawler.run())
+    pages_by_url = {p["url"]: p for p in summary["pages"]}
+
+    assert pages_by_url["https://alpha.test/"]["status"] == 200
+    assert pages_by_url["https://alpha.test/open"]["status"] == 200
+    assert pages_by_url["https://alpha.test/secret"]["error"] == "Blocked by local robot.txt"
+    assert pages_by_url["https://beta.test/"]["status"] == 200
 
 
 def test_cli_help_and_inspect(tmp_path: Path) -> None:

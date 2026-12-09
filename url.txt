@@ -1,0 +1,4 @@
+# Seed URLs for the crawler (one URL per line, # comments and blank lines ignored)
+https://quotes.toscrape.com/
+https://en.wikipedia.org/wiki/Information_theory
+https://docs.python.org/3/library/asyncio.html
