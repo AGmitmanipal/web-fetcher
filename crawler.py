@@ -17,8 +17,10 @@ def print_summary(summary: dict[str, Any], database: str, elapsed_s: float | Non
     print(f"Database:    {database}")
     print(
         f"Total pages: {summary['total_pages']} "
-        f"(ok={summary['ok_pages']}, errors={summary['error_pages']})"
+        f"(ok={summary['ok_pages']}, errors={summary['error_pages']}, "
+        f"pending={summary.get('pending_pages', 0)})"
     )
+    print(f"Crawl state: {summary.get('crawl_status', 'unknown')}")
     print(f"Total words: {summary['total_words']:,}")
     print(f"Total links: {summary['total_links']:,}")
     if elapsed_s is not None:
@@ -83,6 +85,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--fresh", action="store_true", help="Clear existing database rows before crawling"
+    )
+    parser.add_argument(
+        "--resume", action="store_true", help="Resume an interrupted crawl from --database"
+    )
+    parser.add_argument(
+        "--block-private-ips",
+        action="store_true",
+        help="Block requests to loopback, private, or link-local IP addresses (SSRF guard)",
     )
     parser.add_argument("--export-jsonl", help="Optional path to export crawled pages as JSONL")
     parser.add_argument(
@@ -153,6 +163,8 @@ def main() -> None:
             user_agent=args.user_agent,
             respect_robots=not args.no_robots,
             fresh=args.fresh,
+            resume=args.resume,
+            block_private_ips=args.block_private_ips,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

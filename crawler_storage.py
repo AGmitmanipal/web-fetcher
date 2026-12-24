@@ -8,7 +8,7 @@ from typing import Any
 
 
 class PageStore:
-    """SQLite storage for crawled pages, extracted text, and link relationships."""
+    """SQLite storage for crawled pages, link relationships, and resumable frontier state."""
 
     def __init__(self, database: str) -> None:
         self.database = database
@@ -37,6 +37,17 @@ class PageStore:
                 source TEXT NOT NULL,
                 destination TEXT NOT NULL,
                 PRIMARY KEY (source, destination)
+            );
+
+            CREATE TABLE IF NOT EXISTS frontier (
+                url TEXT PRIMARY KEY,
+                depth INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending'
+            );
+
+            CREATE TABLE IF NOT EXISTS crawl_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
             """
         )
@@ -67,9 +78,47 @@ class PageStore:
         self.close()
 
     def clear(self) -> None:
-        """Delete all stored pages and links for a fresh crawl."""
-        self.conn.executescript("DELETE FROM links; DELETE FROM pages;")
+        """Delete all stored pages, links, frontier, and crawl state for a fresh crawl."""
+        self.conn.executescript(
+            "DELETE FROM links; DELETE FROM pages; DELETE FROM frontier; DELETE FROM crawl_state;"
+        )
         self.conn.commit()
+
+    def save_crawl_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO crawl_state (key, value) VALUES (?, ?)",
+            (key, value),
+        )
+
+    def get_crawl_meta(self, key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM crawl_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def enqueue_frontier(self, url: str, depth: int) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO frontier (url, depth, state) VALUES (?, ?, 'pending')",
+            (url, depth),
+        )
+
+    def mark_frontier_done(self, url: str) -> None:
+        self.conn.execute(
+            "UPDATE frontier SET state = 'done' WHERE url = ?",
+            (url,),
+        )
+
+    def get_pending_frontier(self) -> list[tuple[str, int]]:
+        rows = self.conn.execute(
+            "SELECT url, depth FROM frontier WHERE state = 'pending' ORDER BY depth ASC, rowid ASC"
+        ).fetchall()
+        return [(str(r["url"]), int(r["depth"])) for r in rows]
+
+    def get_visited_urls(self) -> set[str]:
+        page_rows = self.conn.execute("SELECT url FROM pages").fetchall()
+        frontier_rows = self.conn.execute("SELECT url FROM frontier").fetchall()
+        return {str(r["url"]) for r in page_rows} | {str(r["url"]) for r in frontier_rows}
 
     def save_page(
         self,
@@ -111,10 +160,14 @@ class PageStore:
             "SELECT COUNT(*) FROM pages WHERE error IS NULL AND status BETWEEN 200 AND 299"
         ).fetchone()[0]
         error_pages = total_pages - ok_pages
+        pending_count = self.conn.execute(
+            "SELECT COUNT(*) FROM frontier WHERE state = 'pending'"
+        ).fetchone()[0]
         total_words = self.conn.execute(
             "SELECT COALESCE(SUM(word_count), 0) FROM pages"
         ).fetchone()[0]
         total_links = self.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0]
+        crawl_status = self.get_crawl_meta("status") or "unknown"
         rows = [
             dict(row)
             for row in self.conn.execute(
@@ -129,8 +182,10 @@ class PageStore:
             "total_pages": total_pages,
             "ok_pages": ok_pages,
             "error_pages": error_pages,
+            "pending_pages": pending_count,
             "total_words": total_words,
             "total_links": total_links,
+            "crawl_status": crawl_status,
             "pages": rows,
         }
 

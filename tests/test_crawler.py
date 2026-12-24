@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 import json
 import sqlite3
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 
 import httpx
 import pytest
 
-from crawler_engine import Crawler, extract_html_content
+from crawler_engine import Crawler, _parse_retry_after_seconds, extract_html_content
 from crawler_storage import PageStore
 from crawler_urls import is_page_url, load_local_robots, load_urls_file, normalize_url
 
@@ -367,3 +370,109 @@ def test_cli_help_and_inspect(tmp_path: Path) -> None:
     )
     assert inspect_proc.returncode == 0
     assert "CLI Test" in inspect_proc.stdout
+
+
+def test_parse_retry_after_http_date_and_seconds() -> None:
+    assert _parse_retry_after_seconds("15") == 15.0
+    future = datetime.now(UTC) + timedelta(seconds=30)
+    parsed = _parse_retry_after_seconds(format_datetime(future, usegmt=True))
+    assert parsed is not None
+    assert 20.0 <= parsed <= 31.0
+    assert _parse_retry_after_seconds("not-a-date") is None
+
+
+def test_streaming_oversized_response_aborts_without_content_length(tmp_path: Path) -> None:
+    class ChunkedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(20):
+                yield b"x" * 200
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            stream=ChunkedStream(),
+            request=request,
+        )
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=2,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        max_response_bytes=500,
+        database=str(tmp_path / "oversized.db"),
+        transport=httpx.MockTransport(handler),
+        quiet=True,
+    )
+    summary = asyncio.run(crawler.run())
+    assert summary["pages"][0]["error"] == "Response body exceeds max size limit"
+
+
+def test_ssrf_block_private_ips(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        return httpx.Response(
+            302,
+            headers={"Location": "http://127.0.0.1:8080/admin"},
+            request=request,
+        )
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=2,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        block_private_ips=True,
+        database=str(tmp_path / "ssrf.db"),
+        transport=httpx.MockTransport(handler),
+        quiet=True,
+    )
+    summary = asyncio.run(crawler.run())
+    assert "restricted/private host blocked" in summary["pages"][0]["error"]
+
+
+def test_resume_crawls_pending_frontier_only(tmp_path: Path) -> None:
+    db_path = tmp_path / "resume.db"
+    with PageStore(str(db_path)) as store:
+        store.save_page("https://example.com/", 0, 200, "Home", None, word_count=5)
+        store.enqueue_frontier("https://example.com/", 0)
+        store.mark_frontier_done("https://example.com/")
+        store.enqueue_frontier("https://example.com/next", 1)
+        store.commit()
+
+    fetched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        fetched.append(str(request.url))
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<html><head><title>Next</title></head><body><p>Resumed page</p></body></html>",
+            request=request,
+        )
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=5,
+        max_depth=1,
+        workers=1,
+        delay=0.0,
+        resume=True,
+        use_sitemaps=False,
+        database=str(db_path),
+        transport=httpx.MockTransport(handler),
+        quiet=True,
+    )
+    summary = asyncio.run(crawler.run())
+    assert fetched == ["https://example.com/next"]
+    assert summary["total_pages"] == 2
+    assert summary["pending_pages"] == 0
+    assert summary["crawl_status"] == "completed"

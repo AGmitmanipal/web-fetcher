@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import json
 import random
+import socket
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -74,12 +78,43 @@ def extract_html_content(html: str, base_url: str) -> tuple[str | None, str, lis
 
 
 def _parse_retry_after_seconds(value: str | None) -> float | None:
-    if not value:
+    """Parse Retry-After in either decimal seconds or RFC 9110 HTTP-date format."""
+    if not value or not value.strip():
         return None
+    cleaned = value.strip()
     try:
-        return max(0.0, float(value.strip()))
+        return max(0.0, float(cleaned))
     except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def is_restricted_host(hostname: str) -> bool:
+    """Return True if hostname is or resolves to a loopback, private, or link-local IP."""
+    clean = hostname.split(":")[0].strip("[]").lower()
+    if clean in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(clean, None)
+        for info in infos:
+            addr = str(info[4][0]).split("%")[0]
+            ip = ipaddress.ip_address(addr)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return True
+    except OSError:
+        return False
+    return False
 
 
 class Crawler:
@@ -104,6 +139,8 @@ class Crawler:
         user_agent: str = USER_AGENT,
         respect_robots: bool = True,
         fresh: bool = False,
+        resume: bool = False,
+        block_private_ips: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         quiet: bool = False,
@@ -161,6 +198,8 @@ class Crawler:
         self.user_agent = user_agent
         self.respect_robots = respect_robots
         self.fresh = fresh
+        self.resume = resume
+        self.block_private_ips = block_private_ips
         self.transport = transport
         self.sleep = sleep
         self.quiet = quiet
@@ -313,40 +352,142 @@ class Crawler:
 
         return True, None
 
+    async def _fetch_once_streaming(
+        self, url: str
+    ) -> tuple[int, httpx.Headers, str | None, bytes | None, str | None]:
+        """Perform one rate-limited, semaphore-bounded streaming GET, enforcing max_response_bytes."""
+        assert self.client is not None, "Crawler client not initialized"
+        host = urlsplit(url).netloc
+        delay = self._effective_delay(url)
+
+        async with self.semaphore:
+            if delay > 0:
+                async with self.rate_locks[host]:
+                    now = time.monotonic()
+                    next_allowed = self.next_requests.get(host, 0.0)
+                    wait = max(0.0, next_allowed - now)
+                    self.next_requests[host] = max(now, next_allowed) + delay
+                if wait > 0:
+                    await self.sleep(wait)
+
+            async with self.client.stream("GET", url) as response:
+                status = response.status_code
+                headers = response.headers
+                if response.is_redirect or status in RETRY_STATUSES or not response.is_success:
+                    return status, headers, response.encoding, None, None
+
+                content_length = headers.get("content-length", "")
+                if content_length.isdigit() and int(content_length) > self.max_response_bytes:
+                    return status, headers, response.encoding, None, "Response exceeds max size limit"
+
+                content_type = headers.get("content-type", "").lower()
+                if "html" not in content_type:
+                    return (
+                        status,
+                        headers,
+                        response.encoding,
+                        None,
+                        f"Not HTML ({content_type or 'unknown'})",
+                    )
+
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > self.max_response_bytes:
+                        return (
+                            status,
+                            headers,
+                            response.encoding,
+                            None,
+                            "Response body exceeds max size limit",
+                        )
+                    chunks.append(chunk)
+                return status, headers, response.encoding, b"".join(chunks), None
+
+    async def _stream_with_retries(
+        self, url: str
+    ) -> tuple[int, httpx.Headers, str | None, bytes | None, str | None]:
+        """Retry transient HTTP/network failures while streaming."""
+        attempts = self.retries + 1
+        last_exc: httpx.HTTPError | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                status, headers, encoding, body, err = await self._fetch_once_streaming(url)
+            except RETRY_ERRORS as exc:
+                last_exc = exc
+                if attempt == attempts:
+                    raise
+                delay = min(8.0, 0.5 * (2 ** (attempt - 1))) * random.random()
+                await self.sleep(delay)
+                continue
+
+            if status in RETRY_STATUSES and attempt < attempts:
+                retry_after = _parse_retry_after_seconds(headers.get("retry-after"))
+                if retry_after is not None:
+                    if retry_after > 60.0:
+                        return status, headers, encoding, body, err
+                    delay = retry_after
+                else:
+                    delay = min(8.0, 0.5 * (2 ** (attempt - 1))) * random.random()
+                await self.sleep(delay)
+                continue
+            return status, headers, encoding, body, err
+
+        assert last_exc is not None
+        raise last_exc
+
     async def fetch_page(self, url: str, depth: int) -> CrawlResult:
         """Fetch one page (following safe same-site redirects) and extract text & links."""
         fetched_at = datetime.now(UTC).isoformat(timespec="seconds")
+        if self.block_private_ips and is_restricted_host(urlsplit(url).netloc):
+            return CrawlResult(
+                url, None, depth, None, None, 0, None, "Blocked restricted/private host", [], fetched_at
+            )
+
         allowed, reason = await self.check_allowed(url)
         if not allowed:
             return CrawlResult(url, None, depth, None, None, 0, None, reason, [], fetched_at)
 
         current_url = url
         try:
-            response: httpx.Response | None = None
+            status: int | None = None
+            headers: httpx.Headers | None = None
+            encoding: str | None = None
+            body: bytes | None = None
+            stream_err: str | None = None
+
             for _ in range(self.max_redirects + 1):
-                response = await self._request_with_retries(current_url)
-                if response.is_redirect:
-                    location = response.headers.get("location")
+                status, headers, encoding, body, stream_err = await self._stream_with_retries(
+                    current_url
+                )
+                if status in {301, 302, 303, 307, 308}:
+                    location = headers.get("location")
                     if not location:
                         return CrawlResult(
-                            url, current_url, depth, response.status_code,
+                            url, current_url, depth, status,
                             None, 0, None, "Redirect missing Location header", [], fetched_at,
                         )
                     next_url = normalize_url(urljoin(current_url, location))
                     if not next_url:
                         return CrawlResult(
-                            url, current_url, depth, response.status_code,
+                            url, current_url, depth, status,
                             None, 0, None, "Invalid redirect target", [], fetched_at,
+                        )
+                    if self.block_private_ips and is_restricted_host(urlsplit(next_url).netloc):
+                        return CrawlResult(
+                            url, next_url, depth, status,
+                            None, 0, None, "Redirect to restricted/private host blocked", [], fetched_at,
                         )
                     if not self.same_site(next_url):
                         return CrawlResult(
-                            url, next_url, depth, response.status_code,
+                            url, next_url, depth, status,
                             None, 0, None, f"Off-site redirect to {next_url}", [], fetched_at,
                         )
                     allowed_next, reason_next = await self.check_allowed(next_url)
                     if not allowed_next:
                         return CrawlResult(
-                            url, next_url, depth, response.status_code,
+                            url, next_url, depth, status,
                             None, 0, None, f"Redirect {reason_next}", [], fetched_at,
                         )
                     current_url = next_url
@@ -354,42 +495,30 @@ class Crawler:
                 break
             else:
                 return CrawlResult(
-                    url, current_url, depth, response.status_code if response else None,
+                    url, current_url, depth, status,
                     None, 0, None, "Too many redirects", [], fetched_at,
                 )
 
-            assert response is not None
-            response.raise_for_status()
-
-            content_length = response.headers.get("content-length", "")
-            if content_length.isdigit() and int(content_length) > self.max_response_bytes:
+            assert status is not None
+            if status >= 400:
                 return CrawlResult(
-                    url, current_url, depth, response.status_code,
-                    None, 0, None, "Response exceeds max size limit", [], fetched_at,
-                )
-            if len(response.content) > self.max_response_bytes:
-                return CrawlResult(
-                    url, current_url, depth, response.status_code,
-                    None, 0, None, "Response body exceeds max size limit", [], fetched_at,
+                    url, current_url, depth, status,
+                    None, 0, None, f"HTTP {status}", [], fetched_at,
                 )
 
-            content_type = response.headers.get("content-type", "").lower()
-            if "html" not in content_type:
+            if stream_err is not None:
                 return CrawlResult(
-                    url, current_url, depth, response.status_code,
-                    None, 0, None, f"Not HTML ({content_type or 'unknown'})", [], fetched_at,
+                    url, current_url, depth, status,
+                    None, 0, None, stream_err, [], fetched_at,
                 )
 
-            title, text, links = extract_html_content(response.text, current_url)
+            assert body is not None
+            html = body.decode(encoding or "utf-8", errors="replace")
+            title, text, links = extract_html_content(html, current_url)
             word_count = len(text.split()) if text else 0
             return CrawlResult(
-                url, current_url, depth, response.status_code,
+                url, current_url, depth, status,
                 title, word_count, text, None, links, fetched_at,
-            )
-        except httpx.HTTPStatusError as exc:
-            return CrawlResult(
-                url, current_url, depth, exc.response.status_code,
-                None, 0, None, str(exc), [], fetched_at,
             )
         except httpx.HTTPError as exc:
             return CrawlResult(
@@ -428,45 +557,69 @@ class Crawler:
                 queue: asyncio.Queue[tuple[str, int] | None] = asyncio.Queue()
                 seen: set[str] = set()
 
-                for seed in self.seed_urls:
-                    p = urlsplit(seed)
-                    origin_base = f"{p.scheme}://{p.netloc}"
-                    if origin_base in active_origins and seed not in seen and len(seen) < self.max_pages:
-                        seen.add(seed)
-                        queue.put_nowait((seed, 0))
+                self.store.save_crawl_meta("status", "running")
+                self.store.save_crawl_meta("seed_urls", json.dumps(self.seed_urls))
+                self.store.save_crawl_meta("max_pages", str(self.max_pages))
+                self.store.save_crawl_meta("max_depth", str(self.max_depth))
 
-                if self.use_sitemaps:
-                    for origin_base in active_origins:
-                        if len(seen) >= self.max_pages:
-                            break
-                        parser = self.remote_robots.get(origin_base)
-                        if parser is None:
-                            continue
-                        origin_host = urlsplit(origin_base).netloc
+                if self.resume:
+                    seen = self.store.get_visited_urls()
+                    for pending_url, pending_depth in self.store.get_pending_frontier():
+                        queue.put_nowait((pending_url, pending_depth))
 
-                        def same_origin(url: str, target_host: str = origin_host) -> bool:
-                            parts = urlsplit(url)
-                            return parts.scheme in {"http", "https"} and parts.netloc == target_host
+                if not self.resume or queue.empty():
+                    for seed in self.seed_urls:
+                        p = urlsplit(seed)
+                        origin_base = f"{p.scheme}://{p.netloc}"
+                        if (
+                            origin_base in active_origins
+                            and seed not in seen
+                            and len(seen) < self.max_pages
+                        ):
+                            seen.add(seed)
+                            self.store.enqueue_frontier(seed, 0)
+                            queue.put_nowait((seed, 0))
 
-                        discovered = await sitemap_urls(
-                            origin_base,
-                            self.max_pages - len(seen),
-                            parser,
-                            same_origin,
-                            self._request_with_retries,
-                            user_agent=self.user_agent,
-                        )
-                        for url in discovered:
-                            if url not in seen and len(seen) < self.max_pages:
-                                seen.add(url)
-                                queue.put_nowait((url, 0))
+                    if self.use_sitemaps:
+                        for origin_base in active_origins:
+                            if len(seen) >= self.max_pages:
+                                break
+                            parser = self.remote_robots.get(origin_base)
+                            if parser is None:
+                                continue
+                            origin_host = urlsplit(origin_base).netloc
 
+                            def same_origin(url: str, target_host: str = origin_host) -> bool:
+                                parts = urlsplit(url)
+                                return (
+                                    parts.scheme in {"http", "https"}
+                                    and parts.netloc == target_host
+                                )
+
+                            discovered = await sitemap_urls(
+                                origin_base,
+                                self.max_pages - len(seen),
+                                parser,
+                                same_origin,
+                                self._request_with_retries,
+                                user_agent=self.user_agent,
+                            )
+                            for url in discovered:
+                                if url not in seen and len(seen) < self.max_pages:
+                                    seen.add(url)
+                                    self.store.enqueue_frontier(url, 0)
+                                    queue.put_nowait((url, 0))
+
+                self.store.commit()
                 if queue.empty():
+                    self.store.save_crawl_meta("status", "completed")
                     return self.store.get_summary()
 
-                worker_count = min(self.workers, len(seen))
+                worker_count = min(self.workers, queue.qsize())
+                processed_since_commit = 0
 
                 async def worker() -> None:
+                    nonlocal processed_since_commit
                     while True:
                         item = await queue.get()
                         if item is None:
@@ -491,6 +644,7 @@ class Crawler:
                                 fetched_at=result.fetched_at,
                             )
                             self.store.save_links(result.url, result.links)
+                            self.store.mark_frontier_done(result.url)
 
                             if depth < self.max_depth:
                                 for link in result.links:
@@ -502,13 +656,23 @@ class Crawler:
                                         and is_page_url(link)
                                     ):
                                         seen.add(link)
+                                        self.store.enqueue_frontier(link, depth + 1)
                                         queue.put_nowait((link, depth + 1))
+
+                            processed_since_commit += 1
+                            if processed_since_commit >= 5:
+                                self.store.commit()
+                                processed_since_commit = 0
                         finally:
                             queue.task_done()
 
                 workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
                 try:
                     await queue.join()
+                    self.store.save_crawl_meta("status", "completed")
+                except BaseException:
+                    self.store.save_crawl_meta("status", "interrupted")
+                    raise
                 finally:
                     for _ in range(worker_count):
                         queue.put_nowait(None)
