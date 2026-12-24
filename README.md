@@ -2,17 +2,17 @@
 
 A single-machine, polite, asynchronous Python web crawler built with `asyncio`, `HTTPX`, `BeautifulSoup`, and `SQLite`.
 
-It is designed for learning backend engineering concepts (async I/O, bounded worker queues, per-host rate limiting, `robots.txt` compliance, retries, and SQLite persistence) and collecting readable text and link graphs from trusted websites.
+It is designed for learning backend engineering concepts (async I/O, worker pools, per-host rate limiting, `robots.txt` handling, retries, and SQLite persistence) and collecting readable text and link graphs from trusted websites.
 
 ---
 
 ## Features
 
 - **Seed URLs via CLI or File**: Accepts a single URL argument or a list of seed URLs in [url.txt](url.txt) (`--urls-file`).
-- **Bounded Async Worker Queue**: Uses `asyncio.Queue` and `asyncio.Semaphore(workers)` to cap concurrent in-flight HTTP requests.
-- **Local & Remote `robots.txt`**: Enforces each site's `/robots.txt` (per RFC 9309) alongside optional local bot rules in [robot.txt](robot.txt) (`--robots-file`).
+- **Async Worker Pool**: Creates up to `--workers` worker tasks to process the dynamically growing URL frontier. The `asyncio.Queue` itself is not bounded; the semaphore caps concurrent HTTP requests.
+- **Local & Remote `robots.txt`**: Applies each site's `/robots.txt` rules along with optional local bot rules in [robot.txt](robot.txt) (`--robots-file`). This is not a claim of full RFC 9309 compliance.
 - **Per-Host Rate Limiting**: Enforces `--delay` (and `Crawl-delay` if larger) independently per host without holding locks across `asyncio.sleep()`.
-- **Safe Redirects & SSRF Guard**: Follows same-host redirects up to `--max-redirects`, checks `robots.txt` on targets, and supports `--block-private-ips` to block loopback/private/link-local destinations.
+- **Redirects & Optional Private-IP Filter**: Follows same-host page redirects up to `--max-redirects`, checks `robots.txt` on targets, and offers a best-effort `--block-private-ips` filter for restricted destinations on outbound requests.
 - **Streaming Size Limit**: Enforces `max_response_bytes` (default 5 MB) while streaming response chunks, aborting oversized downloads before buffering into memory.
 - **Retries with Backoff & `Retry-After`**: Retries transient `408`, `429`, `5xx`, and network/timeout errors using exponential backoff with jitter, and parses `Retry-After` in both seconds and HTTP-date formats.
 - **SQLite Persistence & Resumability**: Stores `pages`, `links`, `frontier`, and `crawl_state` in SQLite, supporting `--resume` after interruption and `--export-jsonl`.
@@ -27,7 +27,7 @@ Seed URLs (CLI / url.txt)
         ▼
   [frontier table + asyncio.Queue] ◄──(discovered same-host links, depth < max_depth)
         │
-        ▼ (bounded by workers)
+        ▼ (up to --workers worker tasks)
   [robots.txt check (local robot.txt + remote /robots.txt)]
         │
         ▼
@@ -108,7 +108,7 @@ Total links: 1,640
 
 - **URL Normalization**: Strips whitespace, `#fragments`, userinfo credentials, and default ports (`:80`, `:443`), lowercases scheme/host, and keeps query parameters intact.
 - **robots.txt**: `401`/`403`/`5xx` or unreachable `/robots.txt` blocks crawling for that origin; `404` allows crawling.
-- **Resumability**: `--resume` restores `pending` URLs from the `frontier` table and `visited` URLs from `pages` + `frontier`. Note that if you change `max_pages` or `max_depth` on resume, previously skipped links are not retroactively re-queued.
+- **Resumability**: `--resume` restores `pending` URLs from the `frontier` table and visited URLs from `pages` + `frontier`. In-flight URLs remain pending if interrupted before their result is saved. Increasing `max_pages` or `max_depth` reconsiders saved links; changing the seed URL list is rejected to prevent mixing separate crawls. URLs beyond a lowered `max_depth` remain pending.
 
 ---
 
@@ -124,7 +124,8 @@ python benchmark.py
 
 ## Limitations & Security Boundaries
 
-- **Trusted CLI Use Only**: Do not expose this CLI as a public URL-fetching service. While `--block-private-ips` checks IP literals and DNS resolution, user-space checks cannot fully prevent DNS rebinding without network-level egress filtering.
+- **Trusted-User CLI Only**: Do not expose this CLI as a public URL-fetching service or accept untrusted URLs. `--block-private-ips` checks IP literals and DNS resolutions, including IPv6, across crawler request paths, but the check is not a complete SSRF defense: DNS can change between validation and connection, and user-space validation cannot guarantee the address used by the HTTP client. Network-level egress controls are required for stronger protection.
+- **Robots Policy Is Best-Effort**: The crawler honors rules using Python's `RobotFileParser` and its own fetch/error policy; it does not implement or claim complete RFC 9309 compliance.
 - **Single-Machine & SQLite**: Designed for single-process `asyncio` crawling; SQLite is not intended for multi-machine distributed writes.
 - **Static HTML Only**: Does not execute JavaScript (SPAs require a headless browser like Playwright).
 

@@ -120,6 +120,18 @@ class PageStore:
         frontier_rows = self.conn.execute("SELECT url FROM frontier").fetchall()
         return {str(r["url"]) for r in page_rows} | {str(r["url"]) for r in frontier_rows}
 
+    def get_saved_links(self) -> list[tuple[int, str]]:
+        rows = self.conn.execute(
+            """
+            SELECT pages.depth + 1 AS depth, links.destination
+            FROM pages
+            JOIN links ON links.source = pages.url
+            WHERE pages.error IS NULL AND pages.status BETWEEN 200 AND 299
+            ORDER BY pages.depth ASC, links.destination ASC
+            """
+        ).fetchall()
+        return [(int(row["depth"]), str(row["destination"])) for row in rows]
+
     def save_page(
         self,
         url: str,

@@ -92,7 +92,7 @@ def main() -> None:
     parser.add_argument(
         "--block-private-ips",
         action="store_true",
-        help="Block requests to loopback, private, or link-local IP addresses (SSRF guard)",
+        help="Best-effort block restricted IP destinations (for trusted CLI use only)",
     )
     parser.add_argument("--export-jsonl", help="Optional path to export crawled pages as JSONL")
     parser.add_argument(

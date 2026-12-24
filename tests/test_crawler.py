@@ -3,17 +3,26 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 import json
+import socket
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import pytest
 
-from crawler_engine import Crawler, _parse_retry_after_seconds, extract_html_content
+from crawler_engine import (
+    Crawler,
+    _parse_retry_after_seconds,
+    extract_html_content,
+    is_restricted_host,
+)
 from crawler_storage import PageStore
 from crawler_urls import is_page_url, load_local_robots, load_urls_file, normalize_url
 
@@ -347,6 +356,63 @@ def test_crawler_multi_seed_and_local_robots_file(tmp_path: Path) -> None:
     assert pages_by_url["https://beta.test/"]["status"] == 200
 
 
+def test_single_seed_uses_configured_workers_for_discovered_pages(tmp_path: Path) -> None:
+    active_requests = 0
+    peak_requests = 0
+    request_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            nonlocal active_requests, peak_requests
+            if self.path == "/robots.txt":
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            with request_lock:
+                active_requests += 1
+                peak_requests = max(peak_requests, active_requests)
+            try:
+                time.sleep(0.05)
+                links = "".join(f"<a href='/page/{i}'>Page {i}</a>" for i in range(3))
+                body = f"<html><body>{links}</body></html>".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                with request_lock:
+                    active_requests -= 1
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        crawler = Crawler(
+            start_url=f"http://127.0.0.1:{port}/",
+            max_pages=4,
+            max_depth=1,
+            workers=4,
+            delay=0.0,
+            use_sitemaps=False,
+            database=str(tmp_path / "concurrent.db"),
+            quiet=True,
+        )
+        summary = asyncio.run(crawler.run())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    assert summary["ok_pages"] == 4
+    assert peak_requests >= 2
+
+
 def test_cli_help_and_inspect(tmp_path: Path) -> None:
     help_proc = subprocess.run(
         [sys.executable, "crawler.py", "--help"],
@@ -437,6 +503,155 @@ def test_ssrf_block_private_ips(tmp_path: Path) -> None:
     assert "restricted/private host blocked" in summary["pages"][0]["error"]
 
 
+@pytest.mark.parametrize(
+    ("hostname", "expected"),
+    [
+        ("::1", True),
+        ("[::1]", True),
+        ("fd00::1", True),
+        ("::ffff:127.0.0.1", True),
+        ("127.0.0.1", True),
+        ("100.64.0.1", True),
+        ("2001:db8::1", True),
+        ("8.8.8.8", False),
+        ("2606:4700:4700::1111", False),
+    ],
+)
+def test_is_restricted_host_handles_ipv4_and_ipv6(hostname: str, expected: bool) -> None:
+    assert is_restricted_host(hostname) is expected
+
+
+def test_private_ip_guard_covers_robots_sitemap_and_page_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    robots_requests: list[str] = []
+
+    def robots_redirect(request: httpx.Request) -> httpx.Response:
+        robots_requests.append(str(request.url))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://[::1]/robots.txt"},
+                request=request,
+            )
+        raise AssertionError("A private robots.txt redirect must not be requested")
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=2,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        block_private_ips=True,
+        use_sitemaps=False,
+        database=str(tmp_path / "robots-redirect.db"),
+        transport=httpx.MockTransport(robots_redirect),
+        quiet=True,
+    )
+    assert asyncio.run(crawler.run())["total_pages"] == 0
+    assert robots_requests == ["https://example.com/robots.txt"]
+
+    sitemap_requests: list[str] = []
+    hostname_lookups = 0
+
+    def resolve_example(hostname: str, port: str | int | None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        nonlocal hostname_lookups
+        assert hostname == "example.com"
+        hostname_lookups += 1
+        address = "10.0.0.5" if hostname_lookups == 2 else "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 443))]
+
+    monkeypatch.setattr("crawler_engine.socket.getaddrinfo", resolve_example)
+
+    def sitemap_redirect(request: httpx.Request) -> httpx.Response:
+        sitemap_requests.append(str(request.url))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200,
+                text="User-agent: *\nSitemap: https://example.com/sitemap.xml\n",
+                request=request,
+            )
+        if request.url.path == "/sitemap.xml":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://[::1]/sitemap.xml"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<html><body>Seed</body></html>",
+            request=request,
+        )
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=2,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        block_private_ips=True,
+        database=str(tmp_path / "sitemap-redirect.db"),
+        transport=httpx.MockTransport(sitemap_redirect),
+        quiet=True,
+    )
+    assert asyncio.run(crawler.run())["ok_pages"] == 1
+    assert sitemap_requests == ["https://example.com/robots.txt", "https://example.com/"]
+
+    page_requests: list[str] = []
+
+    def page_redirect(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        page_requests.append(str(request.url))
+        if request.url.path == "/":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://[::1]/admin"},
+                request=request,
+            )
+        raise AssertionError("A private page redirect must not be requested")
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=1,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        block_private_ips=True,
+        use_sitemaps=False,
+        database=str(tmp_path / "page-redirect.db"),
+        transport=httpx.MockTransport(page_redirect),
+        quiet=True,
+    )
+    summary = asyncio.run(crawler.run())
+    assert "Redirect to restricted/private host blocked" in summary["pages"][0]["error"]
+    assert page_requests == ["https://example.com/"]
+
+    private_requests: list[str] = []
+
+    def should_not_request_private_seed(request: httpx.Request) -> httpx.Response:
+        private_requests.append(str(request.url))
+        raise AssertionError("A private seed must be blocked before any request")
+
+    crawler = Crawler(
+        start_url="http://[::1]/private",
+        max_pages=1,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        block_private_ips=True,
+        respect_robots=False,
+        use_sitemaps=False,
+        database=str(tmp_path / "private-seed.db"),
+        transport=httpx.MockTransport(should_not_request_private_seed),
+        quiet=True,
+    )
+    summary = asyncio.run(crawler.run())
+    assert "restricted/private host" in summary["pages"][0]["error"]
+    assert private_requests == []
+
+
 def test_resume_crawls_pending_frontier_only(tmp_path: Path) -> None:
     db_path = tmp_path / "resume.db"
     with PageStore(str(db_path)) as store:
@@ -476,3 +691,200 @@ def test_resume_crawls_pending_frontier_only(tmp_path: Path) -> None:
     assert summary["total_pages"] == 2
     assert summary["pending_pages"] == 0
     assert summary["crawl_status"] == "completed"
+
+
+def test_interrupted_inflight_request_is_pending_after_restart(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        db_path = tmp_path / "interrupted.db"
+        request_started = asyncio.Event()
+
+        class BlockingTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/robots.txt":
+                    return httpx.Response(404, request=request)
+                request_started.set()
+                await asyncio.Event().wait()
+                raise AssertionError("The blocked request should be cancelled")
+
+        crawler = Crawler(
+            start_url="https://example.com/",
+            max_pages=2,
+            max_depth=0,
+            workers=2,
+            delay=0.0,
+            resume=False,
+            use_sitemaps=False,
+            database=str(db_path),
+            transport=BlockingTransport(),
+            quiet=True,
+        )
+        task = asyncio.create_task(crawler.run())
+        await asyncio.wait_for(request_started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        with PageStore(str(db_path)) as store:
+            interrupted = store.get_summary()
+        assert interrupted["crawl_status"] == "interrupted"
+        assert interrupted["pending_pages"] == 1
+
+        fetched: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/robots.txt":
+                return httpx.Response(404, request=request)
+            fetched.append(str(request.url))
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text="<html><body>Recovered after restart</body></html>",
+                request=request,
+            )
+
+        restarted = Crawler(
+            start_url="https://example.com/",
+            max_pages=2,
+            max_depth=0,
+            workers=2,
+            delay=0.0,
+            resume=True,
+            use_sitemaps=False,
+            database=str(db_path),
+            transport=httpx.MockTransport(handler),
+            quiet=True,
+        )
+        completed = await restarted.run()
+        assert fetched == ["https://example.com/"]
+        assert completed["crawl_status"] == "completed"
+        assert completed["pending_pages"] == 0
+
+        again = Crawler(
+            start_url="https://example.com/",
+            max_pages=2,
+            max_depth=0,
+            workers=1,
+            delay=0.0,
+            resume=True,
+            use_sitemaps=False,
+            database=str(db_path),
+            transport=httpx.MockTransport(handler),
+            quiet=True,
+        )
+        assert (await again.run())["crawl_status"] == "completed"
+        assert fetched == ["https://example.com/"]
+
+    asyncio.run(scenario())
+
+
+def test_worker_exception_does_not_leave_queue_join_hanging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "worker-error.db"
+    with PageStore(str(db_path)) as store:
+        store.enqueue_frontier("https://example.com/first", 0)
+        store.enqueue_frontier("https://example.com/second", 0)
+        store.commit()
+
+    crawler = Crawler(
+        start_url="https://example.com/",
+        max_pages=3,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        resume=True,
+        use_sitemaps=False,
+        database=str(db_path),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(404, request=request)
+        ),
+        quiet=True,
+    )
+
+    async def fail_worker(url: str, depth: int) -> object:
+        raise RuntimeError("simulated worker failure")
+
+    monkeypatch.setattr(crawler, "fetch_page", fail_worker)
+    with pytest.raises(RuntimeError, match="simulated worker failure"):
+        asyncio.run(asyncio.wait_for(crawler.run(), timeout=2.0))
+
+    with PageStore(str(db_path)) as store:
+        summary = store.get_summary()
+    assert summary["crawl_status"] == "interrupted"
+    assert summary["pending_pages"] == 2
+
+
+def test_resume_with_expanded_limits_requeues_saved_links_and_rejects_new_seeds(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "expanded-resume.db"
+
+    def first_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<html><body><a href='/child'>Child</a></body></html>",
+            request=request,
+        )
+
+    first = Crawler(
+        start_url="https://example.com/",
+        max_pages=1,
+        max_depth=0,
+        workers=1,
+        delay=0.0,
+        resume=False,
+        use_sitemaps=False,
+        database=str(db_path),
+        transport=httpx.MockTransport(first_handler),
+        quiet=True,
+    )
+    assert asyncio.run(first.run())["ok_pages"] == 1
+
+    fetched: list[str] = []
+
+    def expanded_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        fetched.append(str(request.url))
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<html><body>Expanded crawl</body></html>",
+            request=request,
+        )
+
+    expanded = Crawler(
+        start_url="https://example.com/",
+        max_pages=3,
+        max_depth=1,
+        workers=2,
+        delay=0.0,
+        resume=True,
+        use_sitemaps=False,
+        database=str(db_path),
+        transport=httpx.MockTransport(expanded_handler),
+        quiet=True,
+    )
+    summary = asyncio.run(expanded.run())
+    assert fetched == ["https://example.com/child"]
+    assert summary["ok_pages"] == 2
+    assert summary["crawl_status"] == "completed"
+
+    incompatible = Crawler(
+        start_url="https://other.example/",
+        max_pages=3,
+        max_depth=1,
+        workers=1,
+        delay=0.0,
+        resume=True,
+        use_sitemaps=False,
+        database=str(db_path),
+        transport=httpx.MockTransport(expanded_handler),
+        quiet=True,
+    )
+    with pytest.raises(ValueError, match="seed URLs differ"):
+        asyncio.run(incompatible.run())
+    assert fetched == ["https://example.com/child"]

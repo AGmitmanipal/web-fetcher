@@ -96,13 +96,19 @@ def _parse_retry_after_seconds(value: str | None) -> float | None:
 
 
 def is_restricted_host(hostname: str) -> bool:
-    """Return True if hostname is or resolves to a loopback, private, or link-local IP."""
-    clean = hostname.split(":")[0].strip("[]").lower()
-    if clean in {"localhost", "127.0.0.1", "::1"}:
+    """Return True when the host resolves to an IP address that is not globally routable."""
+    clean = hostname.strip().strip("[]").split("%", 1)[0].lower()
+    if clean == "localhost" or clean.endswith(".localhost"):
         return True
+
+    def restricted(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return not ip.is_global
+
     try:
         ip = ipaddress.ip_address(clean)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+        return restricted(ip)
     except ValueError:
         pass
     try:
@@ -110,7 +116,7 @@ def is_restricted_host(hostname: str) -> bool:
         for info in infos:
             addr = str(info[4][0]).split("%")[0]
             ip = ipaddress.ip_address(addr)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            if restricted(ip):
                 return True
     except OSError:
         return False
@@ -238,9 +244,20 @@ class Crawler:
                 delay = max(delay, float(remote_delay))
         return delay
 
+    def _check_outbound_host(self, url: str) -> None:
+        if not self.block_private_ips:
+            return
+        hostname = urlsplit(url).hostname
+        if hostname is None or is_restricted_host(hostname):
+            raise httpx.RequestError(
+                "Request to restricted/private host blocked",
+                request=httpx.Request("GET", url),
+            )
+
     async def request(self, url: str) -> httpx.Response:
         """Send a GET request while enforcing worker concurrency and per-host spacing."""
         assert self.client is not None, "Crawler client not initialized"
+        self._check_outbound_host(url)
         host = urlsplit(url).netloc
         delay = self._effective_delay(url)
 
@@ -286,7 +303,7 @@ class Crawler:
         raise last_exc
 
     async def load_robots_for_origin(self, origin_base: str) -> RobotFileParser | None:
-        """Fetch, parse, and cache /robots.txt for an origin per RFC 9309."""
+        """Fetch, parse, and cache the origin's robots.txt policy."""
         if not self.respect_robots:
             parser = RobotFileParser()
             parser.parse([])
@@ -357,6 +374,7 @@ class Crawler:
     ) -> tuple[int, httpx.Headers, str | None, bytes | None, str | None]:
         """Perform one rate-limited, semaphore-bounded streaming GET, enforcing max_response_bytes."""
         assert self.client is not None, "Crawler client not initialized"
+        self._check_outbound_host(url)
         host = urlsplit(url).netloc
         delay = self._effective_delay(url)
 
@@ -440,7 +458,7 @@ class Crawler:
     async def fetch_page(self, url: str, depth: int) -> CrawlResult:
         """Fetch one page (following safe same-site redirects) and extract text & links."""
         fetched_at = datetime.now(UTC).isoformat(timespec="seconds")
-        if self.block_private_ips and is_restricted_host(urlsplit(url).netloc):
+        if self.block_private_ips and is_restricted_host(urlsplit(url).hostname or ""):
             return CrawlResult(
                 url, None, depth, None, None, 0, None, "Blocked restricted/private host", [], fetched_at
             )
@@ -474,7 +492,7 @@ class Crawler:
                             url, current_url, depth, status,
                             None, 0, None, "Invalid redirect target", [], fetched_at,
                         )
-                    if self.block_private_ips and is_restricted_host(urlsplit(next_url).netloc):
+                    if self.block_private_ips and is_restricted_host(urlsplit(next_url).hostname or ""):
                         return CrawlResult(
                             url, next_url, depth, status,
                             None, 0, None, "Redirect to restricted/private host blocked", [], fetched_at,
@@ -527,10 +545,11 @@ class Crawler:
             )
 
     async def run(self) -> dict[str, Any]:
-        """Crawl seed URLs and discovered links via bounded worker queue and save to SQLite."""
+        """Crawl seed URLs and discovered links using a worker pool and SQLite."""
         if self.fresh:
             self.store.clear()
 
+        crawl_started = False
         try:
             async with httpx.AsyncClient(
                 headers={"User-Agent": self.user_agent},
@@ -539,6 +558,23 @@ class Crawler:
                 transport=self.transport,
             ) as client:
                 self.client = client
+
+                previous_status = self.store.get_crawl_meta("status")
+                previous_seed_urls = self.store.get_crawl_meta("seed_urls")
+                if self.resume and previous_seed_urls is not None:
+                    try:
+                        saved_seeds = json.loads(previous_seed_urls)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError("Cannot resume: saved seed URL metadata is invalid") from exc
+                    if saved_seeds != self.seed_urls:
+                        raise ValueError("Cannot resume: seed URLs differ from the saved crawl")
+                previous_max_pages_value = self.store.get_crawl_meta("max_pages")
+                previous_max_pages = (
+                    int(previous_max_pages_value)
+                    if previous_max_pages_value is not None
+                    else self.max_pages
+                )
+                previous_sitemaps = self.store.get_crawl_meta("use_sitemaps")
 
                 seed_origins = list(
                     dict.fromkeys(
@@ -561,11 +597,26 @@ class Crawler:
                 self.store.save_crawl_meta("seed_urls", json.dumps(self.seed_urls))
                 self.store.save_crawl_meta("max_pages", str(self.max_pages))
                 self.store.save_crawl_meta("max_depth", str(self.max_depth))
+                self.store.save_crawl_meta("use_sitemaps", str(self.use_sitemaps).lower())
+                crawl_started = True
 
                 if self.resume:
                     seen = self.store.get_visited_urls()
                     for pending_url, pending_depth in self.store.get_pending_frontier():
-                        queue.put_nowait((pending_url, pending_depth))
+                        if pending_depth <= self.max_depth:
+                            queue.put_nowait((pending_url, pending_depth))
+
+                    for link_depth, link_url in self.store.get_saved_links():
+                        if (
+                            link_depth <= self.max_depth
+                            and link_url not in seen
+                            and self.same_site(link_url)
+                            and is_page_url(link_url)
+                            and len(seen) < self.max_pages
+                        ):
+                            seen.add(link_url)
+                            self.store.enqueue_frontier(link_url, link_depth)
+                            queue.put_nowait((link_url, link_depth))
 
                 if not self.resume or queue.empty():
                     for seed in self.seed_urls:
@@ -580,42 +631,45 @@ class Crawler:
                             self.store.enqueue_frontier(seed, 0)
                             queue.put_nowait((seed, 0))
 
-                    if self.use_sitemaps:
-                        for origin_base in active_origins:
-                            if len(seen) >= self.max_pages:
-                                break
-                            parser = self.remote_robots.get(origin_base)
-                            if parser is None:
-                                continue
-                            origin_host = urlsplit(origin_base).netloc
+                self.store.commit()
+                refresh_sitemaps = (
+                    not self.resume
+                    or previous_status != "completed"
+                    or self.max_pages > previous_max_pages
+                    or previous_sitemaps != str(self.use_sitemaps).lower()
+                )
+                if self.use_sitemaps and refresh_sitemaps:
+                    for origin_base in active_origins:
+                        if len(seen) >= self.max_pages:
+                            break
+                        parser = self.remote_robots.get(origin_base)
+                        if parser is None:
+                            continue
+                        origin_host = urlsplit(origin_base).netloc
 
-                            def same_origin(url: str, target_host: str = origin_host) -> bool:
-                                parts = urlsplit(url)
-                                return (
-                                    parts.scheme in {"http", "https"}
-                                    and parts.netloc == target_host
-                                )
+                        def same_origin(url: str, target_host: str = origin_host) -> bool:
+                            parts = urlsplit(url)
+                            return parts.scheme in {"http", "https"} and parts.netloc == target_host
 
-                            discovered = await sitemap_urls(
-                                origin_base,
-                                self.max_pages - len(seen),
-                                parser,
-                                same_origin,
-                                self._request_with_retries,
-                                user_agent=self.user_agent,
-                            )
-                            for url in discovered:
-                                if url not in seen and len(seen) < self.max_pages:
-                                    seen.add(url)
-                                    self.store.enqueue_frontier(url, 0)
-                                    queue.put_nowait((url, 0))
+                        discovered = await sitemap_urls(
+                            origin_base,
+                            self.max_pages - len(seen),
+                            parser,
+                            same_origin,
+                            self._request_with_retries,
+                            user_agent=self.user_agent,
+                        )
+                        for url in discovered:
+                            if url not in seen and len(seen) < self.max_pages:
+                                seen.add(url)
+                                self.store.enqueue_frontier(url, 0)
+                                queue.put_nowait((url, 0))
 
                 self.store.commit()
                 if queue.empty():
                     self.store.save_crawl_meta("status", "completed")
                     return self.store.get_summary()
 
-                worker_count = min(self.workers, queue.qsize())
                 processed_since_commit = 0
 
                 async def worker() -> None:
@@ -666,21 +720,48 @@ class Crawler:
                         finally:
                             queue.task_done()
 
-                workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
+                workers = [asyncio.create_task(worker()) for _ in range(self.workers)]
+                join_task = asyncio.create_task(queue.join())
                 try:
-                    await queue.join()
+                    done, _ = await asyncio.wait(
+                        [join_task, *workers],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    finished_workers = [task for task in workers if task in done]
+                    for task in finished_workers:
+                        task.result()
+                        raise RuntimeError("Crawler worker exited before the frontier was drained")
+                    await join_task
+                    for task in workers:
+                        if task.done():
+                            task.result()
+                            raise RuntimeError(
+                                "Crawler worker exited before the frontier was drained"
+                            )
                     self.store.save_crawl_meta("status", "completed")
-                except BaseException:
-                    self.store.save_crawl_meta("status", "interrupted")
-                    raise
                 finally:
-                    for _ in range(worker_count):
-                        queue.put_nowait(None)
+                    if not join_task.done():
+                        join_task.cancel()
+                    await asyncio.gather(join_task, return_exceptions=True)
+                    if (
+                        join_task.done()
+                        and not join_task.cancelled()
+                        and join_task.exception() is None
+                    ):
+                        for _ in workers:
+                            queue.put_nowait(None)
+                    else:
+                        for task in workers:
+                            task.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
 
                 self.store.commit()
                 self._log(f"Finished: {len(seen)} URLs processed or checked.")
                 return self.store.get_summary()
+        except BaseException:
+            if crawl_started:
+                self.store.save_crawl_meta("status", "interrupted")
+            raise
         finally:
             self.client = None
             self.store.commit()
